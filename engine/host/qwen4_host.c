@@ -729,6 +729,61 @@ static inline void sdot_row4_hq3(const uint8_t * restrict base, uint32_t row_b,
     out4[3] = vaddvq_f32(a3);
 }
 
+// 2-row x 2-token simultaneous HQ3_0 SDOT kernel: reads weights ONCE for both t0 and t1!
+static inline void sdot_row2_t2_hq3(const uint8_t * restrict base, uint32_t row_b,
+                                    const int8_t * restrict qx0_p, const float * restrict xs0_p, const int32_t * restrict xm0_p,
+                                    const int8_t * restrict qx1_p, const float * restrict xs1_p, const int32_t * restrict xm1_p,
+                                    uint32_t nb, float out0[2], float out1[2]) {
+    const uint8x16_t v_m3   = vdupq_n_u8(0x03);
+    const uint8x16_t v_m4   = vdupq_n_u8(0x04);
+    const int32x4_t  v_zero = vdupq_n_s32(0);
+    const uint8_t *wa = base, *wb = base + row_b;
+    float32x4_t aa0 = vdupq_n_f32(0.0f), aa1 = vdupq_n_f32(0.0f);
+    float32x4_t ab0 = vdupq_n_f32(0.0f), ab1 = vdupq_n_f32(0.0f);
+
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t boff = b * 56;
+        const int8_t *q0 = qx0_p + (b << 7), *q1 = qx1_p + (b << 7);
+        int8x16_t x00=vld1q_s8(q0),    x01=vld1q_s8(q0+16), x02=vld1q_s8(q0+32), x03=vld1q_s8(q0+48);
+        int8x16_t x04=vld1q_s8(q0+64), x05=vld1q_s8(q0+80), x06=vld1q_s8(q0+96), x07=vld1q_s8(q0+112);
+        int8x16_t x10=vld1q_s8(q1),    x11=vld1q_s8(q1+16), x12=vld1q_s8(q1+32), x13=vld1q_s8(q1+48);
+        int8x16_t x14=vld1q_s8(q1+64), x15=vld1q_s8(q1+80), x16=vld1q_s8(q1+96), x17=vld1q_s8(q1+112);
+        float32x4_t s0v = vld1q_f32(xs0_p + (b << 2)), s1v = vld1q_f32(xs1_p + (b << 2));
+        int32x4_t   m0v = vshrq_n_s32(vld1q_s32(xm0_p + (b << 2)), 1);
+        int32x4_t   m1v = vshrq_n_s32(vld1q_s32(xm1_p + (b << 2)), 1);
+
+        #define SDOT3_T2_ROW(WP, A0, A1) do { \
+            const uint8_t *blk = (WP) + boff; \
+            __builtin_prefetch(blk + 224, 0, 0); \
+            uint8x16_t r0 = vld1q_u8(blk + 0), r1 = vld1q_u8(blk + 16), h = vld1q_u8(blk + 32); \
+            int8x16_t u0 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(r0, v_m3),              vandq_u8(vshlq_n_u8(h, 2), v_m4))); \
+            int8x16_t u1 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(r1, v_m3),              vandq_u8(vshlq_n_u8(h, 1), v_m4))); \
+            int8x16_t u2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(vshrq_n_u8(r0, 2), v_m3), vandq_u8(h, v_m4))); \
+            int8x16_t u3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(vshrq_n_u8(r1, 2), v_m3), vandq_u8(vshrq_n_u8(h, 1), v_m4))); \
+            int8x16_t u4 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(vshrq_n_u8(r0, 4), v_m3), vandq_u8(vshrq_n_u8(h, 2), v_m4))); \
+            int8x16_t u5 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(vshrq_n_u8(r1, 4), v_m3), vandq_u8(vshrq_n_u8(h, 3), v_m4))); \
+            int8x16_t u6 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(r0, 6),                 vandq_u8(vshrq_n_u8(h, 4), v_m4))); \
+            int8x16_t u7 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(r1, 6),                 vandq_u8(vshrq_n_u8(h, 5), v_m4))); \
+            float32x4_t wsc = vcvt_f32_f16(vld1_f16((const __fp16 *)(blk + 48))); \
+            int32x4_t d0 = vdotq_s32(vdotq_s32(v_zero, u0, x00), u1, x01); \
+            int32x4_t d1 = vdotq_s32(vdotq_s32(v_zero, u2, x02), u3, x03); \
+            int32x4_t d2 = vdotq_s32(vdotq_s32(v_zero, u4, x04), u5, x05); \
+            int32x4_t d3 = vdotq_s32(vdotq_s32(v_zero, u6, x06), u7, x07); \
+            (A0) = vfmaq_f32((A0), vcvtq_f32_s32(vaddq_s32(vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3)), m0v)), vmulq_f32(wsc, s0v)); \
+            d0 = vdotq_s32(vdotq_s32(v_zero, u0, x10), u1, x11); \
+            d1 = vdotq_s32(vdotq_s32(v_zero, u2, x12), u3, x13); \
+            d2 = vdotq_s32(vdotq_s32(v_zero, u4, x14), u5, x15); \
+            d3 = vdotq_s32(vdotq_s32(v_zero, u6, x16), u7, x17); \
+            (A1) = vfmaq_f32((A1), vcvtq_f32_s32(vaddq_s32(vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3)), m1v)), vmulq_f32(wsc, s1v)); \
+        } while (0)
+        SDOT3_T2_ROW(wa, aa0, aa1);
+        SDOT3_T2_ROW(wb, ab0, ab1);
+        #undef SDOT3_T2_ROW
+    }
+    out0[0] = vaddvq_f32(aa0); out0[1] = vaddvq_f32(ab0);
+    out1[0] = vaddvq_f32(aa1); out1[1] = vaddvq_f32(ab1);
+}
+
 typedef struct {
     const uint8_t *W;
     const int8_t  *qx;
@@ -1885,10 +1940,18 @@ typedef struct {
     int       layer;
     int       T;
     int       n_active;
-    int       active_exp[N_EXPERTS];
+    int       active_exp[N_EXPERTS + 1];
     int       exp_tok_cnt[N_EXPERTS];
     int       exp_toks[N_EXPERTS][PREFILL_MAX_T];
     float     exp_w[N_EXPERTS][PREFILL_MAX_T];
+    // Optional pre-reserved miss-first + overlapped shared-expert scheduling!
+    int       pre_reserved;
+    int       job_type[N_EXPERTS + 1]; // 0=miss, 1=hit, 2=shared_expert
+    uint8_t  *job_blob[N_EXPERTS + 1];
+    off_t     job_foff[N_EXPERTS + 1];
+    const uint8_t *sh_gate, *sh_up, *sh_down;
+    const float   *sh_scales;
+    double    ufs_ms[HOST_THREADS];
     const int8_t  *qx;    // [T, HIDDEN]
     const float   *xs;    // [T, HIDDEN/32]
     const int32_t *xsum8; // [T, HIDDEN/32]
@@ -1900,6 +1963,7 @@ static void prefill_moe_worker(int tid, int nthr, void *p) {
     prefill_moe_arg_t *a = (prefill_moe_arg_t *)p;
     (void)nthr;
     memset(a->thr_out[tid], 0, (size_t)a->T * HIDDEN * sizeof(float));
+    a->ufs_ms[tid] = 0.0;
 
     const uint32_t nb_in  = HIDDEN >> 7,    rb_in  = nb_in * 72;
     const uint32_t nb_mid = MOE_INTER >> 7, rb_mid = nb_mid * 72;
@@ -1911,17 +1975,56 @@ static void prefill_moe_worker(int tid, int nthr, void *p) {
     for (;;) {
         int idx = atomic_fetch_add_explicit(&a->next_exp, 1, memory_order_relaxed);
         if (idx >= a->n_active) break;
+
+        if (a->pre_reserved && a->job_type[idx] == 2) {
+            // Overlapped shared expert (runs concurrently while other cores wait on UFS misses!)
+            for (int t = 0; t < a->T; t++) {
+                const int8_t  *qxt = a->qx    + (size_t)t * HIDDEN;
+                const float   *xst = a->xs    + (size_t)t * ng_in;
+                const int32_t *xmt = a->xsum8 + (size_t)t * ng_in;
+                float act1[MOE_INTER] __attribute__((aligned(64)));
+                float g4[4], u4[4];
+                for (uint32_t r = 0; r < MOE_INTER; r += 4) {
+                    sdot_row4_hq4(a->sh_gate + (size_t)r * rb_in, rb_in, qxt, xst, xmt, nb_in, g4);
+                    sdot_row4_hq4(a->sh_up   + (size_t)r * rb_in, rb_in, qxt, xst, xmt, nb_in, u4);
+                    vst1q_f32(act1 + r, vmulq_f32(neon_silu(vld1q_f32(g4)), vld1q_f32(u4)));
+                }
+                int8_t  qact1[MOE_INTER]      __attribute__((aligned(64)));
+                float   sact1[MOE_INTER >> 5] __attribute__((aligned(64)));
+                int32_t xact1[MOE_INTER >> 5] __attribute__((aligned(64)));
+                quantize_x_q8(act1, qact1, sact1, xact1, MOE_INTER);
+                float32x4_t vw = vdupq_n_f32(a->sh_scales[t]);
+                float d4[4];
+                for (uint32_t r = 0; r < HIDDEN; r += 4) {
+                    sdot_row4_hq4(a->sh_down + (size_t)r * rb_mid, rb_mid, qact1, sact1, xact1, nb_mid, d4);
+                    vst1q_f32(a->thr_out[tid][t] + r, vfmaq_f32(vld1q_f32(a->thr_out[tid][t] + r), vw, vld1q_f32(d4)));
+                }
+            }
+            continue;
+        }
+
         int e = a->active_exp[idx];
         int nt = a->exp_tok_cnt[e];
         const int   *toks = a->exp_toks[e];
         const float *tws  = a->exp_w[e];
 
-        int need_read = 0;
-        off_t foff = 0;
-        uint8_t *blob = ecache_reserve(&a->E->ecache, a->layer, e, &need_read, &foff);
-        if (need_read) {
-            ssize_t got = pread(a->E->ecache.fd, blob, a->E->ecache.exp_bytes, foff);
-            (void)got;
+        uint8_t *blob = NULL;
+        if (a->pre_reserved) {
+            blob = a->job_blob[idx];
+            if (a->job_type[idx] == 0) {
+                double tu0 = now_ms();
+                ssize_t got = pread(a->E->ecache.fd, blob, a->E->ecache.exp_bytes, a->job_foff[idx]);
+                (void)got;
+                a->ufs_ms[tid] += now_ms() - tu0;
+            }
+        } else {
+            int need_read = 0;
+            off_t foff = 0;
+            blob = ecache_reserve(&a->E->ecache, a->layer, e, &need_read, &foff);
+            if (need_read) {
+                ssize_t got = pread(a->E->ecache.fd, blob, a->E->ecache.exp_bytes, foff);
+                (void)got;
+            }
         }
         const int qtype = a->E->ecache.qtype;
         if (qtype == 2) {
@@ -1930,6 +2033,37 @@ static void prefill_moe_worker(int tid, int nthr, void *p) {
             const uint8_t *w_down = blob + 917504;
             const uint32_t rb_in3  = nb_in * 56;
             const uint32_t rb_mid3 = nb_mid * 56;
+            if (nt == 2) {
+                // Single weight read for BOTH tokens t0 and t1 (2x less LPDDR5X bandwidth!)
+                int t0 = toks[0], t1 = toks[1];
+                const int8_t  *qx0 = a->qx    + (size_t)t0 * HIDDEN, *qx1 = a->qx    + (size_t)t1 * HIDDEN;
+                const float   *xs0 = a->xs    + (size_t)t0 * ng_in,  *xs1 = a->xs    + (size_t)t1 * ng_in;
+                const int32_t *xm0 = a->xsum8 + (size_t)t0 * ng_in,  *xm1 = a->xsum8 + (size_t)t1 * ng_in;
+                float act0[MOE_INTER] __attribute__((aligned(64)));
+                float act1[MOE_INTER] __attribute__((aligned(64)));
+                float g0[2], g1[2], u0[2], u1[2];
+                for (uint32_t r = 0; r < MOE_INTER; r += 2) {
+                    sdot_row2_t2_hq3(w_gate + (size_t)r * rb_in3, rb_in3, qx0, xs0, xm0, qx1, xs1, xm1, nb_in, g0, g1);
+                    sdot_row2_t2_hq3(w_up   + (size_t)r * rb_in3, rb_in3, qx0, xs0, xm0, qx1, xs1, xm1, nb_in, u0, u1);
+                    act0[r]     = silu_f(g0[0]) * u0[0];
+                    act0[r + 1] = silu_f(g0[1]) * u0[1];
+                    act1[r]     = silu_f(g1[0]) * u1[0];
+                    act1[r + 1] = silu_f(g1[1]) * u1[1];
+                }
+                int8_t  qa0[MOE_INTER] __attribute__((aligned(64))), qa1[MOE_INTER] __attribute__((aligned(64)));
+                float   sa0[MOE_INTER >> 5] __attribute__((aligned(64))), sa1[MOE_INTER >> 5] __attribute__((aligned(64)));
+                int32_t ma0[MOE_INTER >> 5] __attribute__((aligned(64))), ma1[MOE_INTER >> 5] __attribute__((aligned(64)));
+                quantize_x_q8(act0, qa0, sa0, ma0, MOE_INTER);
+                quantize_x_q8(act1, qa1, sa1, ma1, MOE_INTER);
+                float w0 = tws[0], w1 = tws[1], d0[2], d1[2];
+                float *o0 = a->thr_out[tid][t0], *o1 = a->thr_out[tid][t1];
+                for (uint32_t r = 0; r < HIDDEN; r += 2) {
+                    sdot_row2_t2_hq3(w_down + (size_t)r * rb_mid3, rb_mid3, qa0, sa0, ma0, qa1, sa1, ma1, nb_mid, d0, d1);
+                    o0[r]     += w0 * d0[0]; o0[r + 1] += w0 * d0[1];
+                    o1[r]     += w1 * d1[0]; o1[r + 1] += w1 * d1[1];
+                }
+                continue;
+            }
             for (int i = 0; i < nt; i++) {
                 int t = toks[i];
                 const int8_t  *qxt = a->qx    + (size_t)t * HIDDEN;
@@ -2483,7 +2617,7 @@ static float *forward_prefill_batch(engine_t *E, const int *tok_ids, int n_tok) 
             run_hc_batch(E, L->hc_ffn_norm, L->hc_ffn_down_inj, L->hc_ffn_up, hyper_b, T, inj_b, x_b);
 
             // 4. Expert-grouped MoE + Batched Shared Expert!
-            pmarg.E = E; pmarg.layer = l; pmarg.T = T; pmarg.n_active = 0;
+            pmarg.E = E; pmarg.layer = l; pmarg.T = T; pmarg.n_active = 0; pmarg.pre_reserved = 0;
             memset(pmarg.exp_tok_cnt, 0, sizeof(pmarg.exp_tok_cnt));
             float sh_scales[PREFILL_MAX_T];
             const float *sgw = (const float *)(E->dense_buf + L->ffn_gate_inp_shexp);
@@ -2597,8 +2731,6 @@ static void forward_verify_batch(engine_t *E, const int *tok_ids, int T,
     static float qg_b[SPEC_MAX_T * 8192];
     static float k_b[SPEC_MAX_T * 512];
     static float v_b[SPEC_MAX_T * 512];
-    static float sh_g_b[SPEC_MAX_T * MOE_INTER];
-    static float sh_u_b[SPEC_MAX_T * MOE_INTER];
     static prefill_moe_arg_t pmarg;
 
     double tp0 = now_ms();
@@ -2787,6 +2919,38 @@ static void forward_verify_batch(engine_t *E, const int *tok_ids, int T,
             for (int d = 0; d < HIDDEN; d++) sdot += sgw[d] * xt[d];
             sh_scales[t] = sigmoid_f(sdot);
         }
+        // Pre-reserve all active experts & sort: UFS misses FIRST -> shared expert -> RAM hits!
+        int raw_n = pmarg.n_active;
+        int raw_exp[N_EXPERTS];
+        memcpy(raw_exp, pmarg.active_exp, (size_t)raw_n * sizeof(int));
+        int miss_e[N_EXPERTS], hit_e[N_EXPERTS], nm = 0, nh = 0;
+        uint8_t *m_blob[N_EXPERTS], *h_blob[N_EXPERTS];
+        off_t m_foff[N_EXPERTS];
+        for (int i = 0; i < raw_n; i++) {
+            int e = raw_exp[i], need_r = 0;
+            off_t foff = 0;
+            uint8_t *bl = ecache_reserve(&E->ecache, l, e, &need_r, &foff);
+            if (need_r) { miss_e[nm] = e; m_blob[nm] = bl; m_foff[nm] = foff; nm++; }
+            else        { hit_e[nh]  = e; h_blob[nh] = bl; nh++; }
+        }
+        int nj = 0;
+        for (int i = 0; i < nm; i++) {
+            pmarg.active_exp[nj] = miss_e[i]; pmarg.job_type[nj] = 0;
+            pmarg.job_blob[nj] = m_blob[i]; pmarg.job_foff[nj] = m_foff[i]; nj++;
+        }
+        // Overlapped shared expert runs immediately while other cores wait on UFS misses!
+        pmarg.active_exp[nj] = -1; pmarg.job_type[nj] = 2;
+        pmarg.job_blob[nj] = NULL; pmarg.job_foff[nj] = 0; nj++;
+        for (int i = 0; i < nh; i++) {
+            pmarg.active_exp[nj] = hit_e[i]; pmarg.job_type[nj] = 1;
+            pmarg.job_blob[nj] = h_blob[i]; pmarg.job_foff[nj] = 0; nj++;
+        }
+        pmarg.n_active = nj;
+        pmarg.pre_reserved = 1;
+        pmarg.sh_gate = E->dense_buf + L->sh_gate;
+        pmarg.sh_up   = E->dense_buf + L->sh_up;
+        pmarg.sh_down = E->dense_buf + L->sh_down;
+        pmarg.sh_scales = sh_scales;
         g_t_stage += now_ms() - ta;
 
         ta = now_ms();
@@ -2800,20 +2964,15 @@ static void forward_verify_batch(engine_t *E, const int *tok_ids, int T,
         pmarg.qx = qx_m; pmarg.xs = xs_m; pmarg.xsum8 = xm_m;
         atomic_store_explicit(&pmarg.next_exp, 0, memory_order_relaxed);
         hpool_run(prefill_moe_worker, &pmarg);
-
-        fast_gemm_hq4(E->dense_buf + L->sh_gate, x_b, sh_g_b, (uint32_t)T, MOE_INTER, HIDDEN);
-        fast_gemm_hq4(E->dense_buf + L->sh_up,   x_b, sh_u_b, (uint32_t)T, MOE_INTER, HIDDEN);
-        for (int i = 0; i < T * MOE_INTER; i += 4) {
-            vst1q_f32(sh_g_b + i, vmulq_f32(neon_silu(vld1q_f32(sh_g_b + i)), vld1q_f32(sh_u_b + i)));
-        }
-        fast_gemm_hq4(E->dense_buf + L->sh_down, sh_g_b, mout_b, (uint32_t)T, HIDDEN, MOE_INTER);
+        double max_ufs = 0.0;
+        for (int thr = 0; thr < HOST_THREADS; thr++) if (pmarg.ufs_ms[thr] > max_ufs) max_ufs = pmarg.ufs_ms[thr];
+        g_t_ufs += max_ufs;
 
         for (int t = 0; t < T; t++) {
             float *mo = mout_b + (size_t)t * HIDDEN;
-            float32x4_t vsh = vdupq_n_f32(sh_scales[t]);
             for (int d = 0; d < HIDDEN; d += 4) {
-                float32x4_t s = vmulq_f32(vld1q_f32(mo + d), vsh);
-                for (int thr = 0; thr < HOST_THREADS; thr++) s = vaddq_f32(s, vld1q_f32(pmarg.thr_out[thr][t] + d));
+                float32x4_t s = vld1q_f32(pmarg.thr_out[0][t] + d);
+                for (int thr = 1; thr < HOST_THREADS; thr++) s = vaddq_f32(s, vld1q_f32(pmarg.thr_out[thr][t] + d));
                 vst1q_f32(mo + d, s);
             }
             float *ht = hyper_b + (size_t)t * HC_HIDDEN;
