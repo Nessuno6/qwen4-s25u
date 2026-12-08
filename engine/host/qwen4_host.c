@@ -3279,16 +3279,10 @@ static int engine_init(engine_t *E, const char *model_dir, uint32_t cache_mb) {
         E->npu = 0;
     }
 
-    // 3. Allocate dense buffer (prefer MSE-optimal HQ3_0 dense if present, else full HQ4_0)
+    // 3. Allocate dense buffer (full 4.5bpw HQ4_0 qwen4_dense.bin for crisp factual precision)
     struct stat st;
-    int dense_is_q3 = 0;
-    snprintf(path, sizeof(path), "%s/qwen4_dense_q3.bin", model_dir);
-    if (stat(path, &st) == 0 && st.st_size > 500000000LL) {
-        dense_is_q3 = 1;
-    } else {
-        snprintf(path, sizeof(path), "%s/qwen4_dense.bin", model_dir);
-        if (stat(path, &st) != 0) { perror("stat dense"); return -1; }
-    }
+    snprintf(path, sizeof(path), "%s/qwen4_dense.bin", model_dir);
+    if (stat(path, &st) != 0) { perror("stat dense"); return -1; }
     E->dense_sz = (uint32_t)st.st_size;
     if (npu_ok) {
         rpcmem_init();
@@ -3420,7 +3414,6 @@ static int engine_init(engine_t *E, const char *model_dir, uint32_t cache_mb) {
     int has_mtp_files = (stat(mtp_dpath, &mst1) == 0 && stat(mtp_epath, &mst2) == 0 &&
                          (uint64_t)mst2.st_size >= (uint64_t)N_EXPERTS * EXPERT_BYTES_Q4);
     uint32_t eff_cache_mb = (has_mtp_files && cache_mb > 3400) ? (cache_mb - 450) : cache_mb;
-    if (dense_is_q3) eff_cache_mb += 180; // reinvest RAM saved by HQ3_0 dense into ~130 more expert slots!
 
     // Open Expert LFU-LRU cache (prefer HQ3_0 3.5bpw if present, else HQ4_0 4.5bpw, else HQ2_5)
     struct stat est;
