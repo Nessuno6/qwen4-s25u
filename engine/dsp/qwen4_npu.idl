@@ -1,0 +1,33 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface qwen4_npu : remote_handle64 {
+    long init(rout unsigned long vtcm_bytes, rout unsigned long num_threads);
+    long shutdown();
+
+    // Register a remote_mem_map'd DSP virtual address into slot (0=dense, 1=expert_stage, 2=state, 3=work)
+    long register_buf(in long slot, in unsigned long dsp_va, in unsigned long size);
+    long unregister_buf(in long slot);
+
+    // 6-thread HVX 1024-bit HQ4_0 matrix-vector multiply: y[M] = W[M,K] @ x[K]
+    long gemv_hq4(in long w_slot, in unsigned long w_off,
+                  in unsigned long x_off, in unsigned long y_off,
+                  in unsigned long M, in unsigned long K);
+
+    // HMX 32x32 FP16 matrix-engine prefill GEMM: Y[T,M] = X[T,K] @ W[M,K]^T
+    long gemm_hmx_hq4(in long w_slot, in unsigned long w_off,
+                      in unsigned long x_off, in unsigned long y_off,
+                      in unsigned long T, in unsigned long M, in unsigned long K);
+
+    // Whole MoE layer fused in 8 MB VTCM (8 routed experts in slot 1 + shared expert in slot 0)
+    long moe_fused_vtcm(in unsigned long x_off, in unsigned long y_off,
+                        in unsigned long exp_weights_off, in unsigned long n_exp,
+                        in unsigned long sh_gate_off, in unsigned long sh_up_off,
+                        in unsigned long sh_down_off, in float sh_scale);
+
+    // 32-head Gated DeltaNet recurrent step (1 or T tokens) + Gated RMSNorm
+    long deltanet_step(in unsigned long qkv_off, in unsigned long z_off,
+                       in unsigned long beta_off, in unsigned long g_off,
+                       in unsigned long state_off, in unsigned long norm_w_off,
+                       in unsigned long out_off, in unsigned long T);
+};

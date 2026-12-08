@@ -1,0 +1,32 @@
+# Large model weights & packed binaries
+packed/
+models/
+model_meta/
+*.gguf
+*.bin
+*.safetensors
+
+# Build artifacts & compiled binaries
+app/build/
+app/lib/
+app/*.apk
+app/*.idsig
+app/*.keystore
+*.so
+*.o
+*.a
+*.exe
+engine/host/qwen4_host
+engine/host/npu_verify
+tools/convert_q4_to_q2
+tools/bench_hvx
+probe/probe
+probe/cdsp_probe
+dsp_bringup/dsp_test
+dsp_bringup/host_bringup
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+__pycache__/

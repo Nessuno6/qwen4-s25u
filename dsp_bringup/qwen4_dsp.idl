@@ -1,0 +1,11 @@
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface qwen4_dsp : remote_handle64 {
+    long test_hardware(rout unsigned long vtcm_bytes,
+                       rout unsigned long hmx_lock_api,
+                       rout unsigned long hmx_us,
+                       rout float hmx_max_err,
+                       rout unsigned long hvx_us,
+                       rout float hvx_dot_err);
+};
