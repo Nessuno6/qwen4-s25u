@@ -497,33 +497,69 @@ int qwen4_npu_moe_fused_vtcm(remote_handle64 h,
 // ============================================================================
 // Op 3: HMX 32x32 FP16 Matrix-Engine Prefill GEMM (Y[T, M] = X[T, K] @ W[M, K]^T)
 // ============================================================================
-// Dequantize a [64 x K] tile of HQ4_0 weights -> [K x 64] FP16 transposed for HMX!
-static void dequant_hq4_tile_to_fp16_transposed(const uint8_t *W_base, uint32_t row_start,
-                                                uint32_t M, uint32_t K, __fp16 *B_kx64) {
-    uint32_t row_bytes = (K >> 7) * 72;
-    uint32_t nb = K >> 7;
+// Parallel 6-thread HQ4_0 -> FP16 transposed tile dequantizer directly into 8 MB VTCM!
+// Each thread dequantizes 1 [64 x KT] tile (64 KB) using precomputed 16-entry FP16 LUT per sub-block.
+typedef struct {
+    const uint8_t *W;
+    __fp16        *B_tiles;   // 6 x (KT * 64) FP16 in VTCM (384 KB total)
+    uint32_t       m0;
+    uint32_t       M;
+    uint32_t       K;
+    uint32_t       k0;
+    uint32_t       klen;
+    uint32_t       KT;
+    uint32_t       n_tiles;   // 1..6
+} hmx_deq_job_t;
+
+static void hmx_deq_worker(int tid, int nthr, void *p) {
+    const hmx_deq_job_t *j = (const hmx_deq_job_t *)p;
+    (void)nthr;
+    if ((uint32_t)tid >= j->n_tiles) return;
+
+    const uint32_t tile_m0 = j->m0 + (uint32_t)tid * 64u;
+    const uint32_t KT = j->KT;
+    __fp16 *B_tile = j->B_tiles + (size_t)tid * KT * 64u;
+    const uint32_t row_bytes = (j->K >> 7) * 72u;
+    const uint32_t b_off = (j->k0 >> 7) * 72u;
+    const uint32_t nb_t = j->klen >> 7;
+
     for (uint32_t n = 0; n < 64; n++) {
-        uint32_t r = row_start + n;
-        if (r >= M) {
-            for (uint32_t k = 0; k < K; k++) B_kx64[k * 64 + n] = (__fp16)0.0f;
+        uint32_t r = tile_m0 + n;
+        if (r >= j->M) {
+            for (uint32_t ki = 0; ki < KT; ki++) B_tile[ki * 64 + n] = (__fp16)0.0f;
             continue;
         }
-        const uint8_t *row = W_base + (size_t)r * row_bytes;
-        for (uint32_t b = 0; b < nb; b++) {
-            const uint8_t *blk = row + b * 72;
+        const uint8_t *row_k = j->W + (size_t)r * row_bytes + b_off;
+        for (uint32_t b = 0; b < nb_t; b++) {
+            const uint8_t *blk = row_k + b * 72;
             const __fp16 *ws = (const __fp16 *)(blk + 64);
             float s0 = (float)ws[0], s1 = (float)ws[1], s2 = (float)ws[2], s3 = (float)ws[3];
-            uint32_t k0 = b << 7;
-            for (uint32_t j = 0; j < 32; j++) {
-                uint8_t byte = blk[j];
-                B_kx64[(k0 + j) * 64 + n]      = (__fp16)((float)((int)(byte & 0xF) - 8) * s0);
-                B_kx64[(k0 + j + 64) * 64 + n] = (__fp16)((float)((int)(byte >> 4) - 8) * s2);
+            __fp16 lut0[16], lut1[16], lut2[16], lut3[16];
+            for (int v = 0; v < 16; v++) {
+                float fv = (float)(v - 8);
+                lut0[v] = (__fp16)(fv * s0);
+                lut1[v] = (__fp16)(fv * s1);
+                lut2[v] = (__fp16)(fv * s2);
+                lut3[v] = (__fp16)(fv * s3);
             }
-            for (uint32_t j = 32; j < 64; j++) {
-                uint8_t byte = blk[j];
-                B_kx64[(k0 + j) * 64 + n]      = (__fp16)((float)((int)(byte & 0xF) - 8) * s1);
-                B_kx64[(k0 + j + 64) * 64 + n] = (__fp16)((float)((int)(byte >> 4) - 8) * s3);
+            uint32_t kb = b << 7;
+            __fp16 *dst0 = B_tile + kb * 64 + n;
+            __fp16 *dst2 = B_tile + (kb + 64) * 64 + n;
+            for (uint32_t i = 0; i < 32; i++) {
+                uint8_t byte = blk[i];
+                dst0[i * 64] = lut0[byte & 0xF];
+                dst2[i * 64] = lut2[byte >> 4];
             }
+            __fp16 *dst1 = B_tile + (kb + 32) * 64 + n;
+            __fp16 *dst3 = B_tile + (kb + 96) * 64 + n;
+            for (uint32_t i = 0; i < 32; i++) {
+                uint8_t byte = blk[i + 32];
+                dst1[i * 64] = lut1[byte & 0xF];
+                dst3[i * 64] = lut3[byte >> 4];
+            }
+        }
+        if (j->klen < KT) {
+            for (uint32_t ki = j->klen; ki < KT; ki++) B_tile[ki * 64 + n] = (__fp16)0.0f;
         }
     }
 }
@@ -552,9 +588,7 @@ int qwen4_npu_gemm_hmx_hq4(remote_handle64 h, int w_slot, unsigned int w_off,
         return AEE_SUCCESS;
     }
 
-    // Lock HMX for batched prefill GEMM in chunks of 32 tokens x K_tile=512 x N_tile=64!
     if (HAP_compute_res_hmx_lock(g_vtcm_ctx) != AEE_SUCCESS) {
-        // Fallback to HVX if HMX busy
         int8_t *qx = (int8_t *)(g_vtcm + VTCM_QX_OFF);
         float  *xs = (float  *)(g_vtcm + VTCM_QXS_OFF);
         for (uint32_t t = 0; t < T; t++) {
@@ -566,15 +600,15 @@ int qwen4_npu_gemm_hmx_hq4(remote_handle64 h, int w_slot, unsigned int w_off,
         return AEE_SUCCESS;
     }
 
-    const uint32_t KT = 512; // HMX supports K <= 1024; 512 is a clean divisor of 512, 2048, 4096, 8192
-    uint8_t *v_base = g_vtcm + VTCM_HMX_BASE;
+    const uint32_t KT = 512;
+    uint8_t *v_base    = g_vtcm + VTCM_HMX_BASE;
     uint8_t *vtcm_A    = v_base;                                         // 32 * 512 * 2 = 32 KB
-    uint8_t *vtcm_B    = vtcm_A + 64 * 1024;                             // 512 * 64 * 2 = 64 KB
+    uint8_t *vtcm_B    = vtcm_A + 64 * 1024;                             // 512 * 64 * 2 + bias = 68 KB
     uint8_t *vtcm_bias = vtcm_B + (KT * 64 + 32 * 64) * sizeof(__fp16);  // 4 KB
     uint8_t *vtcm_C    = vtcm_bias + 32 * 64 * sizeof(__fp16);           // 4 KB
     __fp16  *A_tile    = (__fp16 *)(vtcm_C + 8192);                      // 32 KB in VTCM
-    __fp16  *B_tile    = (__fp16 *)((uint8_t *)A_tile + 64 * 1024);      // 64 KB in VTCM
-    __fp16  *C_tile    = (__fp16 *)((uint8_t *)B_tile + 128 * 1024);     // 4 KB in VTCM
+    __fp16  *C_tile    = (__fp16 *)((uint8_t *)A_tile + 64 * 1024);      // 4 KB in VTCM
+    __fp16  *B_tiles   = (__fp16 *)((uint8_t *)C_tile + 8192);           // 6 x 64 KB = 384 KB in VTCM!
 
     memset(vtcm_bias, 0, 32 * 64 * sizeof(__fp16));
     uint32_t *bias_lo = (uint32_t *)vtcm_bias;
@@ -586,7 +620,6 @@ int qwen4_npu_gemm_hmx_hq4(remote_handle64 h, int w_slot, unsigned int w_off,
         uint32_t klen = (K - k0 < KT) ? (K - k0) : KT;
         for (uint32_t t0 = 0; t0 < T; t0 += 32) {
             uint32_t tlen = (T - t0 < 32) ? (T - t0) : 32;
-            // Convert X[t0..t0+32, k0..k0+KT] -> FP16 A_tile
             for (uint32_t ti = 0; ti < 32; ti++) {
                 if (ti < tlen) {
                     const float *xr = X + (size_t)(t0 + ti) * K + k0;
@@ -598,43 +631,28 @@ int qwen4_npu_gemm_hmx_hq4(remote_handle64 h, int w_slot, unsigned int w_off,
             }
             qhblas_hmx_transfer_row_ahf(A_tile, vtcm_A, KT);
 
-            for (uint32_t m0 = 0; m0 < M; m0 += 64) {
-                // Dequantize [64 x KT] slice of W -> B_tile
-                uint32_t row_bytes = (K >> 7) * 72;
-                uint32_t b_off = (k0 >> 7) * 72;
-                for (uint32_t n = 0; n < 64; n++) {
-                    uint32_t r = m0 + n;
-                    if (r >= M) {
-                        for (uint32_t ki = 0; ki < KT; ki++) B_tile[ki * 64 + n] = (__fp16)0.0f;
-                        continue;
-                    }
-                    const uint8_t *row_k = W + (size_t)r * row_bytes + b_off;
-                    uint32_t nb_t = klen >> 7;
-                    for (uint32_t b = 0; b < nb_t; b++) {
-                        const uint8_t *blk = row_k + b * 72;
-                        const __fp16 *ws = (const __fp16 *)(blk + 64);
-                        float s0 = (float)ws[0], s1 = (float)ws[1], s2 = (float)ws[2], s3 = (float)ws[3];
-                        uint32_t kb = b << 7;
-                        for (uint32_t j = 0; j < 32; j++) {
-                            uint8_t byte = blk[j];
-                            B_tile[(kb + j) * 64 + n]      = (__fp16)((float)((int)(byte & 0xF) - 8) * s0);
-                            B_tile[(kb + j + 64) * 64 + n] = (__fp16)((float)((int)(byte >> 4) - 8) * s2);
-                        }
-                        for (uint32_t j = 32; j < 64; j++) {
-                            uint8_t byte = blk[j];
-                            B_tile[(kb + j) * 64 + n]      = (__fp16)((float)((int)(byte & 0xF) - 8) * s1);
-                            B_tile[(kb + j + 64) * 64 + n] = (__fp16)((float)((int)(byte >> 4) - 8) * s3);
-                        }
-                    }
-                }
-                qhblas_hmx_transfer_column_ahf(B_tile, vtcm_B, KT, 64);
-                qhblas_hmx_matrix_matrix_mpy_ahf(vtcm_A, vtcm_B, vtcm_C, C_tile, 32, KT, 64);
+            // Process 6 tiles (384 rows) per parallel dequant wave!
+            const uint32_t wave = 6 * 64;
+            for (uint32_t m0 = 0; m0 < M; m0 += wave) {
+                uint32_t rem_m = M - m0;
+                uint32_t n_tiles = (rem_m + 63u) >> 6;
+                if (n_tiles > 6) n_tiles = 6;
 
-                uint32_t mlen = (M - m0 < 64) ? (M - m0) : 64;
-                for (uint32_t ti = 0; ti < tlen; ti++) {
-                    float *yr = Y + (size_t)(t0 + ti) * M + m0;
-                    const __fp16 *cr = C_tile + ti * 64;
-                    for (uint32_t mi = 0; mi < mlen; mi++) yr[mi] += (float)cr[mi];
+                hmx_deq_job_t djob = { W, B_tiles, m0, M, K, k0, klen, KT, n_tiles };
+                pool_run(hmx_deq_worker, &djob);
+
+                for (uint32_t ti_idx = 0; ti_idx < n_tiles; ti_idx++) {
+                    uint32_t cm0 = m0 + ti_idx * 64u;
+                    __fp16 *B_tile = B_tiles + (size_t)ti_idx * KT * 64u;
+                    qhblas_hmx_transfer_column_ahf(B_tile, vtcm_B, KT, 64);
+                    qhblas_hmx_matrix_matrix_mpy_ahf(vtcm_A, vtcm_B, vtcm_C, C_tile, 32, KT, 64);
+
+                    uint32_t mlen = (M - cm0 < 64) ? (M - cm0) : 64;
+                    for (uint32_t ti = 0; ti < tlen; ti++) {
+                        float *yr = Y + (size_t)(t0 + ti) * M + cm0;
+                        const __fp16 *cr = C_tile + ti * 64;
+                        for (uint32_t mi = 0; mi < mlen; mi++) yr[mi] += (float)cr[mi];
+                    }
                 }
             }
         }

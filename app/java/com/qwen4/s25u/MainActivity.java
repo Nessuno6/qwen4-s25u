@@ -2,6 +2,7 @@ package com.qwen4.s25u;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -55,7 +56,9 @@ public class MainActivity extends Activity {
     private static class ChatMsg {
         boolean isUser;
         String text;
-        ChatMsg(boolean u, String t) { isUser = u; text = t; }
+        String stats; // e.g. "TTFT 1.4s · Read 18.2 t/s · Write 7.5 t/s · 164 tok · 23.2s"
+        ChatMsg(boolean u, String t) { this(u, t, ""); }
+        ChatMsg(boolean u, String t, String s) { isUser = u; text = t; stats = s == null ? "" : s; }
     }
 
     private static class ChatSession {
@@ -89,6 +92,7 @@ public class MainActivity extends Activity {
 
     private final int activeTopK = 8; // Always Full Top-8 for maximum intelligence
     private volatile boolean autoScroll = true;
+    private volatile String pendingIntentPrompt = null;
     private int topInset = 0;
     private int bottomInset = 0;
     private boolean darkMode = false;
@@ -159,7 +163,34 @@ public class MainActivity extends Activity {
         }
         buildUi();
         renderCurrentChat();
+        handlePromptIntent(getIntent());
         startEngineIfNeeded();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handlePromptIntent(intent);
+    }
+
+    private void handlePromptIntent(Intent intent) {
+        if (intent == null) return;
+        String p = intent.getStringExtra("prompt");
+        if (p == null || p.trim().isEmpty()) return;
+        intent.removeExtra("prompt");
+        if (intent.getBooleanExtra("new_chat", false)) {
+            startNewChat();
+        }
+        final String clean = p.trim();
+        if (engineReady && !generating) {
+            ui.post(() -> {
+                inputEdit.setText(clean);
+                onSendOrStop();
+            });
+        } else {
+            pendingIntentPrompt = clean;
+        }
     }
 
     @Override
@@ -416,7 +447,7 @@ public class MainActivity extends Activity {
             tv.setTextColor(colSub);
         } else {
             for (ChatMsg m : currentChat.msgs) {
-                addBubble(m.text, m.isUser);
+                addBubbleWithStats(m.text, m.isUser, m.stats);
             }
         }
         autoScroll = true;
@@ -432,6 +463,10 @@ public class MainActivity extends Activity {
     }
 
     private TextView addBubble(String text, boolean isUser) {
+        return addBubbleWithStats(text, isUser, "")[0];
+    }
+
+    private TextView[] addBubbleWithStats(String text, boolean isUser, String stats) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(isUser ? Gravity.END : Gravity.START);
@@ -439,27 +474,59 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.setMargins(0, dp(5), 0, dp(5));
 
+        int maxW = Math.round(getResources().getDisplayMetrics().widthPixels * (isUser ? 0.80f : 0.94f));
+
+        if (isUser) {
+            TextView tv = new TextView(this);
+            tv.setText(text);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+            tv.setLineSpacing(0f, 1.25f);
+            tv.setTextColor(colText);
+            tv.setTextIsSelectable(true);
+            tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+            tv.setBackground(pillBg(colUserBubble, 0, 26));
+            tv.setMaxWidth(maxW);
+            row.addView(tv);
+            chatColumn.addView(row, rlp);
+            if (autoScroll) scrollView.post(() -> { if (autoScroll) scrollToBottomSafe(); });
+            return new TextView[]{tv, null};
+        }
+
+        // Assistant card: flat 26dp One UI 9 container with body + subtle stats footer
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        card.setBackground(pillBg(colCard, 0, 26));
+
         TextView tv = new TextView(this);
-        tv.setText(isUser ? text : formatMarkdown(text));
+        tv.setText(formatMarkdown(text));
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         tv.setLineSpacing(0f, 1.25f);
         tv.setTextColor(colText);
         tv.setTextIsSelectable(true);
-        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
-        // Flat 26dp One UI 9 card
-        tv.setBackground(pillBg(isUser ? colUserBubble : colCard, 0, 26));
+        tv.setMaxWidth(maxW - dp(32));
+        card.addView(tv);
 
-        int maxW = Math.round(getResources().getDisplayMetrics().widthPixels * (isUser ? 0.80f : 0.94f));
-        tv.setMaxWidth(maxW);
+        TextView statsTv = new TextView(this);
+        statsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        statsTv.setTextColor(colSub);
+        statsTv.setPadding(0, dp(6), 0, 0);
+        if (stats != null && !stats.isEmpty()) {
+            statsTv.setText(stats);
+            statsTv.setVisibility(View.VISIBLE);
+        } else {
+            statsTv.setVisibility(View.GONE);
+        }
+        card.addView(statsTv);
 
-        row.addView(tv);
+        row.addView(card);
         chatColumn.addView(row, rlp);
         if (autoScroll) {
             scrollView.post(() -> {
                 if (autoScroll) scrollToBottomSafe();
             });
         }
-        return tv;
+        return new TextView[]{tv, statsTv};
     }
 
     private void startNewChat() {
@@ -613,6 +680,7 @@ public class MainActivity extends Activity {
                     JSONObject mo = new JSONObject();
                     mo.put("u", m.isUser);
                     mo.put("t", m.text);
+                    if (m.stats != null && !m.stats.isEmpty()) mo.put("s", m.stats);
                     ma.put(mo);
                 }
                 o.put("msgs", ma);
@@ -641,7 +709,7 @@ public class MainActivity extends Activity {
                 if (ma != null) {
                     for (int j = 0; j < ma.length(); j++) {
                         JSONObject mo = ma.getJSONObject(j);
-                        s.msgs.add(new ChatMsg(mo.optBoolean("u"), mo.optString("t")));
+                        s.msgs.add(new ChatMsg(mo.optBoolean("u"), mo.optString("t"), mo.optString("s", "")));
                     }
                 }
                 sessions.add(s);
@@ -677,21 +745,26 @@ public class MainActivity extends Activity {
     private File findModelDir() {
         File internal = getFilesDir();
         File extRoot = getExternalFilesDir(null);
-        // Auto-import full 4.5-bit HQ4_0 experts if pushed to external files dir, removing old 2-bit file
+        // Auto-import any staged model files from external dir into fast raw-F2FS internal storage
         if (internal != null && extRoot != null) {
-            File extQ4 = new File(extRoot, "qwen4_experts.bin");
-            File intQ4 = new File(internal, "qwen4_experts.bin");
-            if (extQ4.exists() && (!intQ4.exists() || intQ4.length() != extQ4.length())) {
-                ui.post(() -> statusView.setText("Importing full 4.5-bit model..."));
-                File oldQ2 = new File(internal, "qwen4_experts_q2.bin");
-                if (oldQ2.exists()) oldQ2.delete();
-                try (FileInputStream in = new FileInputStream(extQ4);
-                     FileOutputStream out = new FileOutputStream(intQ4)) {
-                    byte[] buf = new byte[4 * 1024 * 1024];
-                    int r;
-                    while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
-                    extQ4.delete();
-                } catch (Exception ignored) {}
+            String[] staged = {
+                "qwen4_mtp_dense.bin", "qwen4_mtp_experts.bin",
+                "qwen4_experts_q3.bin", "qwen4_experts.bin"
+            };
+            for (String fname : staged) {
+                File src = new File(extRoot, fname);
+                File dst = new File(internal, fname);
+                if (src.exists() && (!dst.exists() || dst.length() != src.length())) {
+                    final String label = fname;
+                    ui.post(() -> statusView.setText("Importing " + label + "..."));
+                    try (FileInputStream in = new FileInputStream(src);
+                         FileOutputStream out = new FileOutputStream(dst)) {
+                        byte[] buf = new byte[4 * 1024 * 1024];
+                        int r;
+                        while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                        src.delete();
+                    } catch (Exception ignored) {}
+                }
             }
         }
         if (internal != null && new File(internal, "qwen4_dense.bin").exists()) return internal;
@@ -803,7 +876,15 @@ public class MainActivity extends Activity {
                     if (checkHealth()) {
                         engineReady = true;
                         loadingEngine = false;
-                        ui.post(() -> statusView.setText("Ready · On-device Qwen4-35B"));
+                        ui.post(() -> {
+                            statusView.setText("Ready · On-device Qwen4-35B");
+                            if (pendingIntentPrompt != null && !generating) {
+                                String pp = pendingIntentPrompt;
+                                pendingIntentPrompt = null;
+                                inputEdit.setText(pp);
+                                onSendOrStop();
+                            }
+                        });
                         updateLoadButton();
                         return;
                     }
@@ -855,7 +936,9 @@ public class MainActivity extends Activity {
 
         autoScroll = true;
         addBubble(prompt, true);
-        final TextView replyView = addBubble("...", false);
+        final TextView[] pair = addBubbleWithStats("...", false, "");
+        final TextView replyView = pair[0];
+        final TextView statsView = pair[1];
         replyView.setTextIsSelectable(false); // Prevent TextView focus-scroll yank while streaming!
         generating = true;
         updateSendButton();
@@ -875,6 +958,14 @@ public class MainActivity extends Activity {
             HttpURLConnection conn = null;
             StringBuilder sb = new StringBuilder();
             String readTps = "--";
+            String writeTps = "--";
+            int promptToks = 0;
+            int genToks = 0;
+            final long tStart = System.nanoTime();
+            long tFirstTok = 0;
+            long tThinkStart = 0;
+            long thinkMs = 0;
+            boolean inThink = false;
             try {
                 conn = (HttpURLConnection) new URL("http://127.0.0.1:" + ENGINE_PORT + "/chat?k=" + activeTopK).openConnection();
                 activeConn = conn;
@@ -896,18 +987,30 @@ public class MainActivity extends Activity {
                         if (line.startsWith("P:")) {
                             String[] parts = line.substring(2).split(",");
                             if (parts.length >= 1) readTps = parts[0];
-                            final String rStat = "Read " + readTps + " t/s · Writing...";
+                            if (parts.length >= 2) try { promptToks = Integer.parseInt(parts[1]); } catch (Exception ignored) {}
+                            double ttftNow = (System.nanoTime() - tStart) / 1e9;
+                            final String rStat = String.format("TTFT %.2fs · Read %s t/s", ttftNow, readTps);
                             ui.post(() -> statusView.setText(rStat));
                         } else if (line.startsWith("D:")) {
                             String[] parts = line.substring(2).split(",");
-                            if (parts.length >= 1) {
-                                final String dStat = "Read " + readTps + " t/s · Write " + parts[0] + " t/s";
-                                ui.post(() -> statusView.setText(dStat));
-                            }
+                            if (parts.length >= 1) writeTps = parts[0];
+                            if (parts.length >= 2) try { genToks = Integer.parseInt(parts[1]); } catch (Exception ignored) {}
+                            double ttftSec = (tFirstTok > 0 ? (tFirstTok - tStart) : (System.nanoTime() - tStart)) / 1e9;
+                            final String dStat = String.format("TTFT %.2fs · Read %s · Write %s t/s", ttftSec, readTps, writeTps);
+                            ui.post(() -> statusView.setText(dStat));
                         } else if (line.startsWith("T:\"") && line.endsWith("\"")) {
+                            if (tFirstTok == 0) tFirstTok = System.nanoTime();
                             String piece = unescapeJson(line.substring(3, line.length() - 1));
                             sb.append(piece);
                             final String cur = sb.toString();
+                            if (!inThink && cur.contains("<think>")) {
+                                inThink = true;
+                                tThinkStart = System.nanoTime();
+                            }
+                            if (inThink && cur.contains("</think>")) {
+                                inThink = false;
+                                thinkMs = (System.nanoTime() - tThinkStart) / 1_000_000L;
+                            }
                             replyMsg.text = cur;
                             ui.post(() -> {
                                 replyView.setText(formatMarkdown(cur));
@@ -930,7 +1033,27 @@ public class MainActivity extends Activity {
                 activeConn = null;
                 if (conn != null) conn.disconnect();
                 generating = false;
-                ui.post(() -> replyView.setTextIsSelectable(true));
+                if (inThink && tThinkStart > 0) thinkMs = (System.nanoTime() - tThinkStart) / 1_000_000L;
+                double totalSec = (System.nanoTime() - tStart) / 1e9;
+                double ttftSec = (tFirstTok > 0 ? (tFirstTok - tStart) : (System.nanoTime() - tStart)) / 1e9;
+                StringBuilder st = new StringBuilder();
+                st.append(String.format("TTFT %.2fs · Read %s t/s · Write %s t/s", ttftSec, readTps, writeTps));
+                if (thinkMs > 0) st.append(String.format(" · Think %.1fs", thinkMs / 1000.0));
+                if (genToks > 0) st.append(String.format(" · %d tok · %.1fs", genToks, totalSec));
+                final String finalStats = st.toString();
+                final int finalGen = genToks;
+                final String finalHeader = String.format("TTFT %.2fs · Write %s t/s · %d tok", ttftSec, writeTps, finalGen);
+                replyMsg.stats = finalStats;
+                ui.post(() -> {
+                    replyView.setTextIsSelectable(true);
+                    if (statsView != null && finalGen > 0) {
+                        statsView.setText(finalStats);
+                        statsView.setVisibility(View.VISIBLE);
+                    }
+                    if (finalGen > 0) {
+                        statusView.setText(finalHeader);
+                    }
+                });
                 saveHistoryToDisk();
                 updateSendButton();
             }

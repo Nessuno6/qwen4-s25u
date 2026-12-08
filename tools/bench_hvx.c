@@ -87,6 +87,18 @@ int main(void) {
     printf("Hexagon v79 HVX qf32 GEMV (%ux%u = %.2f MB): %.2f ms -> %.2f GB/s\n",
            M, K, w_sz / 1e6, dt, (w_sz / 1e6) / dt);
 
+    // Benchmark HMX Batched Prefill GEMM (T=32, M=12288, K=2048 -> 1.61 GFLOPs!)
+    uint32_t T = 32, HM = 12288;
+    uint32_t x_off = 0, y_off = 512 * 1024;
+    for (uint32_t i = 0; i < T * K; i++) x[i] = ((float)(rand() % 200) - 100.0f) * 0.01f;
+    qwen4_npu_gemm_hmx_hq4(h, 0, 0, x_off, y_off, T, HM, K);
+    double th0 = now_ms();
+    for (int it = 0; it < 10; it++) qwen4_npu_gemm_hmx_hq4(h, 0, 0, x_off, y_off, T, HM, K);
+    double dth = (now_ms() - th0) / 10.0;
+    double gflops = (2.0 * T * HM * K) / (dth * 1e6);
+    printf("Hexagon v79 HMX Prefill GEMM (T=%u, %ux%u): %.2f ms -> %.1f GFLOPS (%.2f ms/tok)\n",
+           T, HM, K, dth, gflops, dth / T);
+
     qwen4_npu_shutdown(h);
     qwen4_npu_close(h);
     return 0;
