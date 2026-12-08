@@ -126,10 +126,10 @@ public class MainActivity extends Activity {
 
     private GradientDrawable edgeFade(boolean top) {
         int transparent = Color.argb(0, Color.red(colBg), Color.green(colBg), Color.blue(colBg));
-        int mid = Color.argb(235, Color.red(colBg), Color.green(colBg), Color.blue(colBg));
+        int solid = colBg;
         return new GradientDrawable(
                 top ? GradientDrawable.Orientation.TOP_BOTTOM : GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{colBg, mid, transparent});
+                new int[]{solid, solid, transparent});
     }
 
     private void attachRecoil(View v, final float scale) {
@@ -173,17 +173,30 @@ public class MainActivity extends Activity {
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(colBg);
 
-        // Full-bleed scrolling chat column with smart auto-scroll
+        // Full-bleed scrolling chat column with rock-solid smart auto-scroll (never fights user!)
         scrollView = new ScrollView(this);
         scrollView.setClipToPadding(false);
         scrollView.setVerticalScrollBarEnabled(false);
+        scrollView.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        final float[] lastTouchY = {0f};
+        scrollView.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                lastTouchY[0] = ev.getY();
+            } else if (ev.getAction() == MotionEvent.ACTION_MOVE) {
+                if (ev.getY() - lastTouchY[0] > dp(8)) {
+                    autoScroll = false; // User dragged down to scroll UP -> stop auto-scrolling immediately!
+                }
+                lastTouchY[0] = ev.getY();
+            }
+            return false;
+        });
         scrollView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
             View child = scrollView.getChildAt(0);
             if (child == null) return;
             int distFromBottom = child.getBottom() - (scrollY + scrollView.getHeight());
-            if (scrollY < oldScrollY && distFromBottom > dp(48)) {
+            if (scrollY < oldScrollY && distFromBottom > dp(32)) {
                 autoScroll = false;
-            } else if (distFromBottom <= dp(32)) {
+            } else if (distFromBottom <= dp(24)) {
                 autoScroll = true;
             }
         });
@@ -328,7 +341,7 @@ public class MainActivity extends Activity {
             headerBar.setPadding(dp(16), topInset + dp(10), dp(12), dp(8));
 
             FrameLayout.LayoutParams tf = (FrameLayout.LayoutParams) topFadeView.getLayoutParams();
-            tf.height = topInset + dp(88);
+            tf.height = topInset + dp(104);
             topFadeView.setLayoutParams(tf);
 
             FrameLayout.LayoutParams bf = (FrameLayout.LayoutParams) bottomFadeView.getLayoutParams();
@@ -407,7 +420,15 @@ public class MainActivity extends Activity {
             }
         }
         autoScroll = true;
-        scrollView.post(() -> scrollView.fullScroll(View.FOCUS_DOWN));
+        scrollView.post(() -> scrollToBottomSafe());
+    }
+
+    private void scrollToBottomSafe() {
+        View child = scrollView.getChildAt(0);
+        if (child != null) {
+            int y = Math.max(0, child.getBottom() - scrollView.getHeight());
+            scrollView.scrollTo(0, y);
+        }
     }
 
     private TextView addBubble(String text, boolean isUser) {
@@ -435,7 +456,7 @@ public class MainActivity extends Activity {
         chatColumn.addView(row, rlp);
         if (autoScroll) {
             scrollView.post(() -> {
-                if (autoScroll) scrollView.fullScroll(View.FOCUS_DOWN);
+                if (autoScroll) scrollToBottomSafe();
             });
         }
         return tv;
@@ -763,7 +784,7 @@ public class MainActivity extends Activity {
                         "--dir", modelDir.getAbsolutePath(),
                         "--serve", String.valueOf(ENGINE_PORT),
                         "--max-tokens", "512",
-                        "--temp", "0.5"
+                        "--temp", "0.3"
                 );
                 Map<String, String> env = pb.environment();
                 env.put("LD_LIBRARY_PATH", "/system/lib64:/vendor/lib64:" + libDir);
@@ -835,6 +856,7 @@ public class MainActivity extends Activity {
         autoScroll = true;
         addBubble(prompt, true);
         final TextView replyView = addBubble("...", false);
+        replyView.setTextIsSelectable(false); // Prevent TextView focus-scroll yank while streaming!
         generating = true;
         updateSendButton();
         statusView.setText("Reading prompt...");
@@ -891,7 +913,7 @@ public class MainActivity extends Activity {
                                 replyView.setText(formatMarkdown(cur));
                                 if (autoScroll) {
                                     scrollView.post(() -> {
-                                        if (autoScroll) scrollView.fullScroll(View.FOCUS_DOWN);
+                                        if (autoScroll) scrollToBottomSafe();
                                     });
                                 }
                             });
@@ -908,6 +930,7 @@ public class MainActivity extends Activity {
                 activeConn = null;
                 if (conn != null) conn.disconnect();
                 generating = false;
+                ui.post(() -> replyView.setTextIsSelectable(true));
                 saveHistoryToDisk();
                 updateSendButton();
             }
