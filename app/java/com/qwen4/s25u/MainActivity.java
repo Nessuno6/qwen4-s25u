@@ -748,6 +748,7 @@ public class MainActivity extends Activity {
         // Auto-import any staged model files from external dir into fast raw-F2FS internal storage
         if (internal != null && extRoot != null) {
             String[] staged = {
+                "qwen4_dense_q3.bin",
                 "qwen4_mtp_dense.bin", "qwen4_mtp_experts.bin",
                 "qwen4_experts_q3.bin", "qwen4_experts.bin"
             };

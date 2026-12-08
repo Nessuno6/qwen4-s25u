@@ -1065,11 +1065,63 @@ static void neon_gemv_q2_worker(int tid, int nthr, void *p) {
     }
 }
 
+static void neon_gemv_q3_worker(int tid, int nthr, void *p) {
+    neon_gemv_arg_t *a = (neon_gemv_arg_t *)p;
+    uint32_t nb = a->K >> 7;
+    uint32_t row_b = nb * 56;
+    (void)tid; (void)nthr;
+    for (;;) {
+        uint32_t r0 = atomic_fetch_add_explicit(&a->next_row, a->blk_rows, memory_order_relaxed);
+        if (r0 >= a->M) break;
+        uint32_t r1 = r0 + a->blk_rows;
+        if (r1 > a->M) r1 = a->M;
+        for (uint32_t r = r0; r + 4 <= r1; r += 4) {
+            sdot_row4_hq3(a->W + (size_t)r * row_b, row_b, a->qx, a->xs, a->xsum8, nb, a->y + r);
+        }
+    }
+}
+
+static void neon_gemm_q3_worker(int tid, int nthr, void *p) {
+    neon_gemm_arg_t *a = (neon_gemm_arg_t *)p;
+    const uint32_t nb = a->K >> 7;
+    const uint32_t row_b = nb * 56;
+    const uint32_t ngrp = a->K >> 5;
+    const uint32_t T = a->T;
+    (void)tid; (void)nthr;
+    for (;;) {
+        uint32_t r0 = atomic_fetch_add_explicit(&a->next_row, a->blk_rows, memory_order_relaxed);
+        if (r0 >= a->M) break;
+        uint32_t r1 = r0 + a->blk_rows;
+        if (r1 > a->M) r1 = a->M;
+        if (T == 2) {
+            const int8_t  *qx0 = a->qx, *qx1 = a->qx + a->K;
+            const float   *xs0 = a->xs, *xs1 = a->xs + ngrp;
+            const int32_t *xm0 = a->xsum8, *xm1 = a->xsum8 + ngrp;
+            float o0[2], o1[2];
+            for (uint32_t r = r0; r + 2 <= r1; r += 2) {
+                sdot_row2_t2_hq3(a->W + (size_t)r * row_b, row_b, qx0, xs0, xm0, qx1, xs1, xm1, nb, o0, o1);
+                a->Y[r]            = o0[0]; a->Y[r + 1]        = o0[1];
+                a->Y[a->M + r]     = o1[0]; a->Y[a->M + r + 1] = o1[1];
+            }
+        } else {
+            for (uint32_t t = 0; t < T; t++) {
+                const int8_t  *qxt = a->qx    + (size_t)t * a->K;
+                const float   *xst = a->xs    + (size_t)t * ngrp;
+                const int32_t *xmt = a->xsum8 + (size_t)t * ngrp;
+                float *yt = a->Y + (size_t)t * a->M;
+                for (uint32_t r = r0; r + 4 <= r1; r += 4) {
+                    sdot_row4_hq3(a->W + (size_t)r * row_b, row_b, qxt, xst, xmt, nb, yt + r);
+                }
+            }
+        }
+    }
+}
+
 static void fast_gemv_dense_preq(const uint8_t *W, uint8_t dtype, const int8_t *qx, const float *xs, const int32_t *xsum8,
                                  float *y, uint32_t M, uint32_t K) {
     uint32_t br = (M >= 4096) ? 64u : ((M >= 512) ? 32u : 16u);
     neon_gemv_arg_t arg = { W, qx, xs, xsum8, y, M, K, br, 0 };
-    hpool_run(dtype == 2 ? neon_gemv_q2_worker : neon_gemv_worker, &arg);
+    hpool_run(dtype == 3 ? neon_gemv_q3_worker : (dtype == 2 ? neon_gemv_q2_worker : neon_gemv_worker), &arg);
 }
 
 static void fast_gemv_dense(const uint8_t *W, uint8_t dtype, const float *x, float *y, uint32_t M, uint32_t K) {
@@ -1081,6 +1133,20 @@ static void fast_gemv_dense(const uint8_t *W, uint8_t dtype, const float *x, flo
 }
 
 static void fast_gemm_dense(const uint8_t *W, uint8_t dtype, const float *X, float *Y, uint32_t T, uint32_t M, uint32_t K) {
+    if (dtype == 3) {
+        if (T == 1) { fast_gemv_dense(W, 3, X, Y, M, K); return; }
+        static int8_t  qx_b[PREFILL_MAX_T * 8192]  __attribute__((aligned(64)));
+        static float   xs_b[PREFILL_MAX_T * 256]   __attribute__((aligned(64)));
+        static int32_t xm_b[PREFILL_MAX_T * 256]   __attribute__((aligned(64)));
+        uint32_t ngrp = K >> 5;
+        for (uint32_t t = 0; t < T; t++) {
+            quantize_x_q8(X + (size_t)t * K, qx_b + (size_t)t * K, xs_b + (size_t)t * ngrp, xm_b + (size_t)t * ngrp, K);
+        }
+        uint32_t br = (M >= 4096) ? 64u : 32u;
+        neon_gemm_arg_t arg = { W, qx_b, xs_b, xm_b, Y, T, M, K, br, 0 };
+        hpool_run(neon_gemm_q3_worker, &arg);
+        return;
+    }
     if (dtype == 2) {
         for (uint32_t t = 0; t < T; t++) fast_gemv_dense(W, 2, X + (size_t)t * K, Y + (size_t)t * M, M, K);
     } else {
@@ -3213,10 +3279,16 @@ static int engine_init(engine_t *E, const char *model_dir, uint32_t cache_mb) {
         E->npu = 0;
     }
 
-    // 3. Allocate dense buffer (full-precision 4.5bpw HQ4_0 qwen4_dense.bin for crisp accuracy)
+    // 3. Allocate dense buffer (prefer MSE-optimal HQ3_0 dense if present, else full HQ4_0)
     struct stat st;
-    snprintf(path, sizeof(path), "%s/qwen4_dense.bin", model_dir);
-    if (stat(path, &st) != 0) { perror("stat dense"); return -1; }
+    int dense_is_q3 = 0;
+    snprintf(path, sizeof(path), "%s/qwen4_dense_q3.bin", model_dir);
+    if (stat(path, &st) == 0 && st.st_size > 500000000LL) {
+        dense_is_q3 = 1;
+    } else {
+        snprintf(path, sizeof(path), "%s/qwen4_dense.bin", model_dir);
+        if (stat(path, &st) != 0) { perror("stat dense"); return -1; }
+    }
     E->dense_sz = (uint32_t)st.st_size;
     if (npu_ok) {
         rpcmem_init();
@@ -3348,6 +3420,7 @@ static int engine_init(engine_t *E, const char *model_dir, uint32_t cache_mb) {
     int has_mtp_files = (stat(mtp_dpath, &mst1) == 0 && stat(mtp_epath, &mst2) == 0 &&
                          (uint64_t)mst2.st_size >= (uint64_t)N_EXPERTS * EXPERT_BYTES_Q4);
     uint32_t eff_cache_mb = (has_mtp_files && cache_mb > 3400) ? (cache_mb - 450) : cache_mb;
+    if (dense_is_q3) eff_cache_mb += 180; // reinvest RAM saved by HQ3_0 dense into ~130 more expert slots!
 
     // Open Expert LFU-LRU cache (prefer HQ3_0 3.5bpw if present, else HQ4_0 4.5bpw, else HQ2_5)
     struct stat est;
