@@ -2270,14 +2270,14 @@ static int engine_init(engine_t *E, const char *model_dir, uint32_t cache_mb) {
     memcpy(E->ple_vsizes, ehdr + 192, 16 * 8);
     printf("20B Engram table opened (UFS-streamed, 0 MB RAM): %llu rows\n", (unsigned long long)E->ple_n_rows);
 
-    // 5. Open Expert LFU-LRU cache (prefer HQ2_5 3.0bpw if present, else HQ4_0)
+    // 5. Open Expert LFU-LRU cache (prefer full 4.5bpw HQ4_0 for full intelligence!)
     struct stat est;
-    snprintf(path, sizeof(path), "%s/qwen4_experts_q2.bin", model_dir);
-    if (stat(path, &est) == 0 && (uint64_t)est.st_size >= (uint64_t)N_LAYERS * N_EXPERTS * EXPERT_BYTES_Q2) {
-        if (ecache_init(&E->ecache, path, cache_mb, 1) != 0) return -1;
-    } else {
-        snprintf(path, sizeof(path), "%s/qwen4_experts.bin", model_dir);
+    snprintf(path, sizeof(path), "%s/qwen4_experts.bin", model_dir);
+    if (stat(path, &est) == 0 && (uint64_t)est.st_size >= (uint64_t)N_LAYERS * N_EXPERTS * EXPERT_BYTES_Q4) {
         if (ecache_init(&E->ecache, path, cache_mb, 0) != 0) return -1;
+    } else {
+        snprintf(path, sizeof(path), "%s/qwen4_experts_q2.bin", model_dir);
+        if (ecache_init(&E->ecache, path, cache_mb, 1) != 0) return -1;
     }
 
     // 6. Host L2/L3-cached DeltaNet states (FP16), FP16 routers, conv states, KV cache & Dual-Chip pool
@@ -2424,7 +2424,7 @@ static void run_http_server(engine_t *E, int port, int max_tokens, float temp, i
             int  recent[64];
             int  n_recent = 0;
             for (int s = 0; s < max_tokens; s++) {
-                int next_tok = sample_token_rep(logits, VOCAB_SIZE, temp, recent, n_recent, 1.12f);
+                int next_tok = sample_token_rep(logits, VOCAB_SIZE, temp, recent, n_recent, 1.08f);
                 if ((uint32_t)next_tok == E->tok.eos_id || next_tok == 248046 || next_tok == 248044) break;
                 if (n_recent < 64) recent[n_recent++] = next_tok;
                 else { memmove(recent, recent + 1, 63 * sizeof(int)); recent[63] = next_tok; }

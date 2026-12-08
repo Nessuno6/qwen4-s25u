@@ -75,7 +75,6 @@ public class MainActivity extends Activity {
     private TextView statusView;
     private LinearLayout topActionPill;
     private TextView historyBtn;
-    private TextView speedToggleBtn;
     private TextView loadToggleBtn;
     private LinearLayout inputCapsule;
     private EditText inputEdit;
@@ -88,7 +87,7 @@ public class MainActivity extends Activity {
     private volatile boolean generating = false;
     private volatile HttpURLConnection activeConn;
 
-    private int activeTopK = 8; // 8=Full (best quality), 6=K6, 4=Fast
+    private final int activeTopK = 8; // Always Full Top-8 for maximum intelligence
     private volatile boolean autoScroll = true;
     private int topInset = 0;
     private int bottomInset = 0;
@@ -237,7 +236,7 @@ public class MainActivity extends Activity {
         titleCol.addView(statusView);
         headerBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Detached 48dp One UI 9 glass action pill (Chats | Full | Unload)
+        // Detached 48dp One UI 9 glass action pill (Chats | Unload)
         topActionPill = new LinearLayout(this);
         topActionPill.setOrientation(LinearLayout.HORIZONTAL);
         topActionPill.setGravity(Gravity.CENTER_VERTICAL);
@@ -251,22 +250,10 @@ public class MainActivity extends Activity {
         historyBtn.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         historyBtn.setTextColor(colText);
         historyBtn.setGravity(Gravity.CENTER);
-        historyBtn.setPadding(dp(11), 0, dp(9), 0);
+        historyBtn.setPadding(dp(12), 0, dp(10), 0);
         historyBtn.setOnClickListener(v -> showHistorySheet());
         attachRecoil(historyBtn, 0.96f);
         topActionPill.addView(historyBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
-
-        speedToggleBtn = new TextView(this);
-        speedToggleBtn.setText("Full");
-        speedToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        speedToggleBtn.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        speedToggleBtn.setTextColor(colSub);
-        speedToggleBtn.setGravity(Gravity.CENTER);
-        speedToggleBtn.setPadding(dp(8), 0, dp(8), 0);
-        speedToggleBtn.setOnClickListener(v -> cycleSpeedMode());
-        attachRecoil(speedToggleBtn, 0.96f);
-        topActionPill.addView(speedToggleBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
 
         loadToggleBtn = new TextView(this);
@@ -366,7 +353,6 @@ public class MainActivity extends Activity {
         titleView.setTextColor(colText);
         statusView.setTextColor(colSub);
         historyBtn.setTextColor(colText);
-        speedToggleBtn.setTextColor(colSub);
         topActionPill.setBackground(pillBg(colGlass, colGlassRim, 999));
         topActionPill.setElevation(darkMode ? 0f : dp(4));
         updateLoadButton();
@@ -669,12 +655,25 @@ public class MainActivity extends Activity {
 
     private File findModelDir() {
         File internal = getFilesDir();
-        if (internal != null) {
-            File oldQ2 = new File(internal, "qwen4_dense_q2.bin");
-            if (oldQ2.exists()) oldQ2.delete();
-            if (new File(internal, "qwen4_dense.bin").exists()) return internal;
-        }
         File extRoot = getExternalFilesDir(null);
+        // Auto-import full 4.5-bit HQ4_0 experts if pushed to external files dir, removing old 2-bit file
+        if (internal != null && extRoot != null) {
+            File extQ4 = new File(extRoot, "qwen4_experts.bin");
+            File intQ4 = new File(internal, "qwen4_experts.bin");
+            if (extQ4.exists() && (!intQ4.exists() || intQ4.length() != extQ4.length())) {
+                ui.post(() -> statusView.setText("Importing full 4.5-bit model..."));
+                File oldQ2 = new File(internal, "qwen4_experts_q2.bin");
+                if (oldQ2.exists()) oldQ2.delete();
+                try (FileInputStream in = new FileInputStream(extQ4);
+                     FileOutputStream out = new FileOutputStream(intQ4)) {
+                    byte[] buf = new byte[4 * 1024 * 1024];
+                    int r;
+                    while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                    extQ4.delete();
+                } catch (Exception ignored) {}
+            }
+        }
+        if (internal != null && new File(internal, "qwen4_dense.bin").exists()) return internal;
         File ext = new File(extRoot, "qwen4");
         if (new File(ext, "qwen4_dense.bin").exists()) return ext;
         if (extRoot != null && new File(extRoot, "qwen4_dense.bin").exists()) return extRoot;
@@ -711,17 +710,6 @@ public class MainActivity extends Activity {
                 loadToggleBtn.setEnabled(true);
             }
         });
-    }
-
-    private void cycleSpeedMode() {
-        if (activeTopK == 8) activeTopK = 6;
-        else if (activeTopK == 6) activeTopK = 4;
-        else activeTopK = 8;
-        String label = (activeTopK == 4) ? "Fast" : (activeTopK == 6 ? "K6" : "Full");
-        speedToggleBtn.setText(label);
-        if (engineReady && !generating) {
-            statusView.setText("Ready · Mode " + label + " (Top-" + activeTopK + ")");
-        }
     }
 
     private void toggleLoadUnload() {
